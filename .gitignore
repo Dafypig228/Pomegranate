@@ -1,0 +1,13 @@
+# the index, models and everything made from my files stay on the laptop
+data/
+reports/
+testset/
+tests/
+models/
+tools/
+__pycache__/
+*.db
+*.db-*
+*.docx
+*.pdf
+eval.txt

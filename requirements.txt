@@ -1,0 +1,13 @@
+torch
+transformers
+huggingface_hub
+numpy
+pymupdf
+Pillow
+pillow-heif
+opencv-python
+rapidocr
+onnxruntime-gpu
+fastmcp
+psutil
+zstandard
