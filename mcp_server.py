@@ -33,6 +33,7 @@ from pom import vectors
 from pom.db import connect
 from pom.private import mask
 from pom.search import search as _search
+from pom.worker import EmbedProxy, RerankProxy, SiglipProxy, Worker
 
 MAX_READ = 6000
 mcp = FastMCP("pomegranate", instructions=(
@@ -41,7 +42,11 @@ mcp = FastMCP("pomegranate", instructions=(
     "open_on_screen (the user sees it, nothing is sent). Use open_private only when the user clearly "
     "wants you to read it. Use the 'id' from search results when calling other tools."))
 
-_state = {"emb": None, "vindex": None, "vparts": 0, "sig": None, "iindex": None, "iparts": 0}
+_state = {"vindex": None, "vparts": 0, "iindex": None, "iparts": 0}
+# the models live in worker processes (pom/worker.py): they quit after 10 min without a search and give
+# all their memory back; this server keeps only the vectors (~0.5 GB)
+_cpu = Worker("cpu")      # bge-m3 for questions, SigLIP 2 for find_picture
+_gpu = Worker("gpu")      # the reranker on the card
 _lock = threading.Lock()
 _ilock = threading.Lock()
 
@@ -53,17 +58,14 @@ def _db():
 
 
 def _meaning():
-    """bge-m3 + text vectors, loaded once (on the CPU: one query is fast there, and the GPU stays
-    free for indexing jobs). Vectors are reloaded when an indexing run added new parts."""
+    """bge-m3 (in the cpu worker; on the CPU one query is fast, and the GPU stays free for indexing jobs)
+    + text vectors, reloaded when an indexing run added new parts."""
     with _lock:
         n = len(vectors.parts())
         if n and n != _state["vparts"]:
             _state["vindex"] = vectors.Index()
             _state["vparts"] = n
-        if _state["emb"] is None and n:
-            from pom.embed import Embedder
-            _state["emb"] = Embedder(device="cpu")
-    return _state["emb"], _state["vindex"]
+    return (EmbedProxy(_cpu) if n else None), _state["vindex"]
 
 
 def _pictures():
@@ -74,10 +76,7 @@ def _pictures():
         if n and n != _state["iparts"]:
             _state["iindex"] = vectors.Index(C.IMAGE_VEC_DIR, dim=768)
             _state["iparts"] = n
-        if _state["sig"] is None and n:
-            from pom.visual import Siglip
-            _state["sig"] = Siglip(device="cpu")
-    return _state["sig"], _state["iindex"]
+    return (SiglipProxy(_cpu) if n else None), _state["iindex"]
 
 
 def _file(con, file_id):
@@ -98,44 +97,52 @@ def _gpu_busy() -> bool:
         return False
     for pf in JOBS.glob("*.pid"):
         if pf.stem.rsplit("_", 2)[0] in GPU_SCRIPTS:
-            try:
-                if _pid_alive(int(pf.read_text())):
-                    return True
-            except ValueError:
-                pass
+            if _job_alive(pf):
+                return True
     return False
 
 
+def _job_alive(pid_file) -> bool | None:
+    """Is the job of this .pid file still running? Windows reuses process numbers, so an old .pid file can
+    point at an unrelated process (for example a search worker): it only counts if that process started
+    when the file was written."""
+    try:
+        pid = int(pid_file.read_text())
+    except (ValueError, OSError):
+        return False
+    alive = _pid_alive(pid)
+    if not alive:
+        return alive
+    try:
+        import psutil
+        return abs(psutil.Process(pid).create_time() - pid_file.stat().st_mtime) < 30
+    except Exception:
+        return alive
+
+
 def _unload_reranker():
-    with _rlock:
-        if _state.get("rr") is not None:
-            _state["rr"] = None
-            import gc
-            gc.collect()
-            try:
-                import torch
-                torch.cuda.empty_cache()
-            except Exception:
-                pass
+    """Ends the gpu worker: the card and all the memory it held are free again."""
+    _gpu.stop()
 
 
 def _reranker():
-    """bge-reranker-v2-m3 on the GPU (12 s per search on the CPU: too slow). None while a GPU job runs
-    or when the card has no room; search then falls back to the fused keyword + meaning order."""
+    """bge-reranker-v2-m3 on the GPU, in the gpu worker (12 s per search on the CPU: too slow). None while a
+    GPU job runs or when the card has no room; search then falls back to the fused keyword + meaning order."""
     if _gpu_busy():
         _unload_reranker()
         return None
     with _rlock:
-        if _state.get("rr") is None:
-            try:
-                import torch
-                if not torch.cuda.is_available() or torch.cuda.mem_get_info()[0] < 2700 * 2**20:
-                    return None
-                from pom.rerank import Reranker
-                _state["rr"] = Reranker(device="cuda")
-            except Exception:
-                return None
-        return _state["rr"]
+        try:
+            return RerankProxy(_gpu) if _gpu.call("load", "rr") == [True] else None
+        except Exception:
+            return None
+
+
+def _warm_cpu():
+    try:
+        _cpu.call("load", "emb")
+    except Exception:
+        pass
 
 
 def search(query: str, limit: int = 10, deep: bool = False) -> list[dict]:
@@ -148,8 +155,11 @@ def search(query: str, limit: int = 10, deep: bool = False) -> list[dict]:
     deep=True reads 2.5x more candidates (slower, ~5 s): use it when the first try missed."""
     con = _db()
     emb, vindex = _meaning()
+    if emb is not None and not _cpu.alive():        # after a pause: both workers start at the same time
+        threading.Thread(target=_warm_cpu, daemon=True).start()
+    rr = _reranker()
     res = _search(query, limit=min(limit, 25), safe=True, con=con, embedder=emb, vindex=vindex,
-                  reranker=_reranker(), deep=deep)
+                  reranker=rr, deep=deep)
     for r in res:                                   # add ids so other tools can refer to files
         r["id"] = r.pop("_id", None)
     return res
@@ -409,7 +419,7 @@ def job_status(job: str = "") -> dict:
         state = "running" if proc.poll() is None else f"finished, exit code {proc.returncode}"
     else:
         pid_file = JOBS / f"{job}.pid"
-        alive = _pid_alive(int(pid_file.read_text())) if pid_file.exists() else None
+        alive = _job_alive(pid_file) if pid_file.exists() else None
         idle = int(_time.time() - log.stat().st_mtime)
         state = {True: "running", False: "stopped"}.get(alive, "unknown") + f" (log last written {idle} s ago)"
     text = _clean(log.read_bytes().replace(b"\x00", b"").decode("utf-8", "replace"))
@@ -422,6 +432,8 @@ def stop_job(job: str) -> dict:
     pid_file = JOBS / f"{job}.pid"
     if not pid_file.exists():
         return {"error": f"no job {job}"}
+    if _job_alive(pid_file) is False:
+        return {"job": job, "output": "not running (nothing was stopped)"}
     pid = int(pid_file.read_text())
     r = subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, text=True,
                        encoding="utf-8", errors="replace",
@@ -444,6 +456,7 @@ for fn in (search, teach, timeline, versions, find_picture, show_picture, read, 
     mcp.tool(fn)
 
 if __name__ == "__main__":
-    # load bge-m3 and the vectors in the background right away, so the first search doesn't time out
-    threading.Thread(target=lambda: (_meaning(), _pictures(), _reranker()), daemon=True).start()
+    # only the vectors are loaded at start. The model workers start with the first search (~20 s once):
+    # Claude Desktop can run two copies of this server, and a copy nobody searches with should cost ~0.5 GB, not 9
+    threading.Thread(target=lambda: (_meaning(), _pictures()), daemon=True).start()
     mcp.run()

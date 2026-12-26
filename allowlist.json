@@ -31,7 +31,12 @@
   "timeline_probe",
   "timeline_build",
   "gallery_build",
-  "stats"
+  "stats",
+  "repo_push",
+  "mem_check",
+  "mem_profile",
+  "worker_check",
+  "server_check"
  ],
  "packages": [
   "rapidocr",

@@ -1,4 +1,6 @@
-"""bge-m3 text embedder (fp32 on the GTX 1650: fp16 is 4x slower on this card)."""
+"""bge-m3 text embedder (fp32 on the GTX 1650: fp16 is 4x slower on this card).
+On the CPU (search queries) it is kept in bfloat16: half the RAM (about 1.8 GB less), and its vectors match
+the fp32 ones at cosine 0.9999 (measured with mem_profile.py, 26 Dec 2026), so search results don't change."""
 
 import os
 
@@ -9,13 +11,16 @@ os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 
 
 class Embedder:
-    def __init__(self, device=None):
+    def __init__(self, device=None, dtype=None):
         import torch
         from transformers import AutoModel, AutoTokenizer
         self.torch = torch
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         self.tok = AutoTokenizer.from_pretrained(C.EMBED_MODEL)
-        self.model = AutoModel.from_pretrained(C.EMBED_MODEL).to(self.device).eval()
+        if dtype is None:
+            dtype = torch.bfloat16 if self.device == "cpu" else torch.float32
+        self.model = AutoModel.from_pretrained(C.EMBED_MODEL, torch_dtype=dtype,
+                                               low_cpu_mem_usage=True).to(self.device).eval()
 
     def __call__(self, texts):
         """Returns a float32 numpy array (n, 1024), rows normalized."""

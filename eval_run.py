@@ -2,6 +2,7 @@
 Score search against the test sets in tests/*.jsonl.
     python eval_run.py               # all sets
     python eval_run.py heldout       # one set
+    python eval_run.py working --test --rerank --workers   # models in worker processes, as in the server
     python eval_run.py working --limit=200   # ranks up to 200: is the answer in the candidate pool at all?
 An item with answers = [] is scored as a "not found" question: right only if search says nothing
 passes (not possible until calibrated confidence exists, so it counts as a miss for now).
@@ -74,9 +75,17 @@ def main():
     con = connect()
     t0 = time.time()
     vindex = vectors.Index() if vectors.parts() else None
-    emb = (Embedder(device="cpu" if "--rerank" in sys.argv else None)) if vindex is not None else None
+    emb = (Embedder(device="cpu" if "--rerank" in sys.argv else None)) if vindex is not None and "--workers" not in sys.argv else None
     rr = None
-    if "--rerank" in sys.argv or "--rerank-cpu" in sys.argv:
+    if "--workers" in sys.argv:                 # the same models, run in worker processes like the server does
+        from pom.worker import EmbedProxy, RerankProxy, Worker
+        cpu_w, gpu_w = Worker("cpu"), Worker("gpu")
+        emb = EmbedProxy(cpu_w) if vindex is not None else None
+        if "--rerank" in sys.argv:
+            if gpu_w.call("load", "rr") != [True]:
+                sys.exit("reranker worker: no card or no room on it")
+            rr = RerankProxy(gpu_w)
+    elif "--rerank" in sys.argv or "--rerank-cpu" in sys.argv:
         from pom.rerank import Reranker
         model = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--model=")), None)
         rr = Reranker(device="cpu" if "--rerank-cpu" in sys.argv else None, model=model,
