@@ -88,7 +88,7 @@ def _file(con, file_id):
 
 # scripts that use the GPU: while one runs, search skips the reranker so the job keeps the card
 GPU_SCRIPTS = {"embed_index", "embed_test", "ocr_index", "ocr_test", "image_index", "vlm_test", "ws_ask",
-               "gpu_soak", "gpu_check", "gpu_check2", "eval_run", "things_build"}
+               "gpu_soak", "gpu_check", "gpu_check2", "eval_run", "things_build", "name_index"}
 _rlock = threading.Lock()
 
 

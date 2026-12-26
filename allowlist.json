@@ -36,7 +36,9 @@
   "mem_check",
   "mem_profile",
   "worker_check",
-  "server_check"
+  "server_check",
+  "q_probe",
+  "name_index"
  ],
  "packages": [
   "rapidocr",

@@ -11,6 +11,7 @@ import json
 import re
 import sqlite3
 
+from . import names as N
 from .db import connect
 from .private import mask
 
@@ -248,6 +249,16 @@ def search(q, limit=10, safe=True, con=None, embedder=None, vindex=None, reranke
             else:
                 fused[fid] = {"pages": mh["pages"], "snip": mh["snip"], "via": "meaning", "cid": mh["cid"],
                               "rrf": 1 / (RRF_K + mh["rank"]), "mr": mh["rank"], "mscore": mh["score"]}
+        # file names by meaning (a name can say what a bare table doesn't)
+        for nrank, (fid, (r, ncos)) in enumerate(N.hits(_qv[0]).items(), 1):
+            if fid in fused:
+                fused[fid]["rrf"] += 1 / (RRF_K + r)
+                fused[fid]["nr"] = r
+                if "name meaning" not in fused[fid]["via"]:
+                    fused[fid]["via"] += "+name meaning"
+            else:
+                fused[fid] = {"pages": [], "snip": None, "via": "name meaning", "cid": None,
+                              "rrf": 1 / (RRF_K + r), "nr": r}
         for tid, trank in thing_hits(q, con, embedder=embedder).items():
             t, names = _thing_doc(con, tid)
             if not t or not t[1]:
@@ -262,7 +273,7 @@ def search(q, limit=10, safe=True, con=None, embedder=None, vindex=None, reranke
         # (a fused top-N lets common-word keyword hits crowd out meaning-only answers)
         fok = {fid for fid, h in [(f, h) for f, h in ranked if h.get("filter_ok")][:pool]}
         cand = [(fid, hit) for fid, hit in ranked if hit.get("kr", 1e9) <= pool or hit.get("mr", 1e9) <= pool
-                or hit.get("tr", 1e9) <= 5 or fid in fok]
+                or hit.get("tr", 1e9) <= 5 or hit.get("nr", 1e9) <= N.NAME_TOP or fid in fok]
         meta = {fid: (con.execute("SELECT path, fp, size FROM files WHERE id=?", (fid,)).fetchone()
                       if not isinstance(fid, tuple) else (hit["thing"][0][1], None, None)) for fid, hit in cand}
         paths = {fid: m[0] for fid, m in meta.items()}
@@ -291,7 +302,7 @@ def search(q, limit=10, safe=True, con=None, embedder=None, vindex=None, reranke
         if debug is not None:                 # for tuning: every candidate with its first-stage rank and score
             debug += [{"path": paths[fid], "fp": f"{meta[fid][1]}:{meta[fid][2]}" if meta[fid][1] else None,
                        "rrf_rank": i + 1, "rrf": hit["rrf"], "rerank": hit["rerank"],
-                       "kr": hit.get("kr"), "mr": hit.get("mr"), "mscore": hit.get("mscore"),
+                       "kr": hit.get("kr"), "mr": hit.get("mr"), "mscore": hit.get("mscore"), "nr": hit.get("nr"),
                        "via": hit["via"]} for i, (fid, hit) in enumerate(cand)]
         ranked = sorted(cand, key=lambda kv: -(kv[1]["rerank"] + FILTER_BONUS * bool(kv[1].get("filter_ok"))))
 
